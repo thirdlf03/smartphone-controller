@@ -131,6 +131,27 @@
       if (bullets.length > 200) bullets.shift();
     }
 
+    // 敵
+    const enemies = []; // {x,y,r,vy,amp,omega,phase,hp,color}
+    let enemySpawnTimer = 0;
+    let playerHit = 0; // 被弾エフェクト時間（秒）
+
+    function spawnEnemy(){
+      const r = (14 + Math.random()*16) * DPR;
+      const x = r + Math.random() * (cvs.width - r*2);
+      const y = -r - Math.random()*120;
+      const vy = (60 + Math.random()*120) * DPR; // 下向き速度
+      const amp = (20 + Math.random()*80) * DPR; // 横揺れの幅（px/sec）
+      const omega = 1 + Math.random()*2;        // 横揺れの速さ（rad/sec）
+      const phase = Math.random() * Math.PI * 2; // ずらし
+      const hp = r > 22*DPR ? 2 : 1;
+      enemies.push({ x, y, r, vy, amp, omega, phase, hp, color:'#ff5468' });
+      if (enemies.length > 60) enemies.shift();
+    }
+
+    // 開始時に少しだけ出しておく
+    for (let i=0;i<6;i++) spawnEnemy();
+
     function loop(){
       const now = performance.now();
       const dt = Math.min(0.05, (now - lastTick) / 1000); // clamp 50ms
@@ -162,17 +183,83 @@
       if (player.y < pad) { player.y = pad; player.vy = 0; }
       if (player.y > cvs.height - pad) { player.y = cvs.height - pad; player.vy = 0; }
 
+      // 敵の更新＆描画（プレイヤーの下に表示）
+      (function updateAndDrawEnemies(){
+        // スポーン管理
+        enemySpawnTimer += dt;
+        if (enemySpawnTimer > 0.9 && enemies.length < 20) {
+          enemySpawnTimer = 0;
+          spawnEnemy();
+        }
+        for (let i = enemies.length - 1; i >= 0; i--) {
+          const e = enemies[i];
+          // 移動（縦に落ちつつ、横はサインでふらつく）
+          e.y += e.vy * dt;
+          e.x += Math.sin(now*0.003 + e.phase) * e.amp * dt;
+          // 画面外で消去
+          if (e.y - e.r > cvs.height + 80) { enemies.splice(i,1); continue; }
+          // 描画（赤いグロー）
+          ctx.save();
+          const grd = ctx.createRadialGradient(e.x, e.y, 0, e.x, e.y, e.r * 2.6);
+          grd.addColorStop(0, 'rgba(255,90,110,0.9)');
+          grd.addColorStop(1, 'rgba(255,90,110,0)');
+          ctx.fillStyle = grd;
+          ctx.beginPath();
+          ctx.arc(e.x, e.y, e.r*2.6, 0, Math.PI*2);
+          ctx.fill();
+          ctx.fillStyle = '#ff5468';
+          ctx.beginPath();
+          ctx.arc(e.x, e.y, e.r, 0, Math.PI*2);
+          ctx.fill();
+          ctx.restore();
+        }
+      })();
+
+      // プレイヤーと敵の軽い接触判定（当たると赤リング）
+      for (let i=0;i<enemies.length;i++){
+        const e = enemies[i];
+        const dx = e.x - player.x, dy = e.y - player.y;
+        const rr = e.r + player.r;
+        if (dx*dx + dy*dy <= rr*rr) { playerHit = 0.18; break; }
+      }
+
       // 機体を描画（進行方向へ向ける）
       const ang = Math.atan2(player.vy, player.vx);
       if (Math.hypot(player.vx, player.vy) > 10) aimAngle = ang;
       drawShip(player.x, player.y, player.r, ang);
 
-      // 弾の更新＆描画
+      // 被弾中のリング表示
+      if (playerHit > 0) {
+        playerHit = Math.max(0, playerHit - dt);
+        ctx.save();
+        ctx.strokeStyle = `rgba(255,90,110,${0.4 + 0.4*Math.sin(now*0.02)})`;
+        ctx.lineWidth = 3 * DPR;
+        ctx.beginPath();
+        ctx.arc(player.x, player.y, player.r*1.6, 0, Math.PI*2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 弾の更新＆描画（敵との衝突も処理）
       for (let i = bullets.length - 1; i >= 0; i--) {
         const b = bullets[i];
         b.life += dt;
         b.x += b.vx * dt;
         b.y += b.vy * dt;
+        // 敵と衝突判定
+        let hit = false;
+        for (let j = enemies.length - 1; j >= 0; j--) {
+          const e = enemies[j];
+          const dx = b.x - e.x, dy = b.y - e.y;
+          const rr = b.r + e.r;
+          if (dx*dx + dy*dy <= rr*rr) {
+            hit = true;
+            e.hp -= 1;
+            if (e.hp <= 0) enemies.splice(j, 1);
+            break;
+          }
+        }
+        if (hit) { bullets.splice(i, 1); continue; }
         // 画面外 or 寿命で削除
         if (b.life > 3 || b.x < -50 || b.y < -50 || b.x > cvs.width + 50 || b.y > cvs.height + 50) {
           bullets.splice(i, 1);
@@ -194,6 +281,15 @@
         ctx.fill();
         ctx.restore();
       }
+
+      // 右上に状況表示
+      ctx.save();
+      ctx.fillStyle = 'rgba(231,236,255,0.75)';
+      ctx.font = `${14*DPR}px system-ui, -apple-system, Segoe UI, Roboto, sans-serif`;
+      const text = `Enemies: ${enemies.length}  Bullets: ${bullets.length}`;
+      const tw = ctx.measureText(text).width;
+      ctx.fillText(text, cvs.width - tw - 12*DPR, 22*DPR);
+      ctx.restore();
 
       requestAnimationFrame(loop);
     }
