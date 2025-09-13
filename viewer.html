@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PCビューア（傾きで操作）</title>
+  <style>
+    html, body { margin:0; height:100%; }
+    body { background:#0b1020; color:#e7ecff; font-family:system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    #hud { position:fixed; left:16px; top:16px; background:rgba(10,12,20,.6); border:1px solid rgba(255,255,255,.08); padding:12px 14px; border-radius:12px; backdrop-filter: blur(6px); }
+    #hud input { padding:8px 10px; border-radius:8px; border:1px solid #3a3f60; background:#0f1530; color:#e7ecff; }
+    #hud button { padding:8px 10px; border-radius:8px; border:0; background:#2a72ff; color:white; cursor:pointer; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:.9em; margin-left:6px; }
+    .ok { background:#1f6a36; } .warn { background:#8a4b00; } .err { background:#8a1f1f; }
+    #canvas { width:100vw; height:100vh; display:block; }
+    .legend { font-size:.9em; opacity:.8; margin-top:8px; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+      <label>Room</label>
+      <input id="room" placeholder="default" />
+      <button id="connect">接続</button>
+      <span id="status" class="pill warn">未接続</span>
+    </div>
+    <div class="legend">スマホで <code>/index.html</code> を開き、同じRoomで「接続して開始」</div>
+  </div>
+  <canvas id="canvas"></canvas>
+
+  <script>
+    const cvs = document.getElementById('canvas');
+    const ctx = cvs.getContext('2d');
+    const DPR = Math.max(1, window.devicePixelRatio || 1);
+
+    function resize(){
+      cvs.width = Math.floor(window.innerWidth * DPR);
+      cvs.height = Math.floor(window.innerHeight * DPR);
+    }
+    window.addEventListener('resize', resize); resize();
+
+    const roomInput = document.getElementById('room');
+    roomInput.value = (new URLSearchParams(location.search).get('room')) || 'default';
+    const statusEl = document.getElementById('status');
+    const connectBtn = document.getElementById('connect');
+
+    const defaultWsScheme = (location.protocol === 'https:' ? 'wss' : 'ws');
+    const wsURL = `${defaultWsScheme}://${location.host}`;
+    let ws = null;
+
+    function setStatus(text, cls){ statusEl.textContent = text; statusEl.className = 'pill ' + cls; }
+
+    connectBtn.addEventListener('click', () => {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+      ws = new WebSocket(wsURL);
+      setStatus('接続中…','warn');
+      ws.addEventListener('open', () => {
+        setStatus('接続済み','ok');
+        ws.send(JSON.stringify({ type:'join', role:'viewer', room:roomInput.value.trim() || 'default' }));
+      });
+      ws.addEventListener('close', () => setStatus('未接続','warn'));
+      ws.addEventListener('error', () => setStatus('エラー','err'));
+      ws.addEventListener('message', (ev) => {
+        try{
+          const data = JSON.parse(ev.data);
+          if (data.type === 'orient' && data.room === (roomInput.value.trim() || 'default')) {
+            onTilt(data);
+          } else if (data.type === 'shoot' && data.room === (roomInput.value.trim() || 'default')) {
+            spawnBullet();
+          }
+        }catch{}
+      });
+    });
+
+    // プレイヤーとゲームループ
+    const player = {
+      x: 0, y: 0, r: 20 * DPR, vx: 0, vy: 0,
+      color: '#53d1ff'
+    };
+    function resetPlayer(){
+      player.x = cvs.width/2; player.y = cvs.height*0.75; player.vx = 0; player.vy = 0;
+    }
+    resetPlayer();
+
+    let targetVX = 0, targetVY = 0; // 傾き→速度
+    let lastTick = performance.now();
+
+    function onTilt({ beta, gamma }){
+      // gamma: 左右 [-90,90], beta: 前後 [-180,180]
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+      const nX = clamp(gamma / 30, -1, 1); // 左右感度
+      const nY = clamp(beta / 30, -1, 1);  // 前後感度
+      const maxSpeed = 550 * DPR;          // px/sec
+      targetVX = nX * maxSpeed;
+      targetVY = nY * maxSpeed;
+    }
+
+    function drawShip(x, y, r, angle){
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.beginPath();
+      ctx.moveTo(r, 0);
+      ctx.lineTo(-r * 0.7, r * 0.6);
+      ctx.lineTo(-r * 0.3, 0);
+      ctx.lineTo(-r * 0.7, -r * 0.6);
+      ctx.closePath();
+      ctx.fillStyle = player.color;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // 弾
+    const bullets = []; // {x,y,vx,vy,r,life}
+    let aimAngle = -Math.PI/2; // 静止時の向き（上）
+
+    function spawnBullet(){
+      // 現在の移動方向を弾の向きにする（静止時は最後の向き）
+      const speed = Math.hypot(player.vx, player.vy);
+      if (speed > 10) aimAngle = Math.atan2(player.vy, player.vx);
+      const r = 4 * DPR;
+      const muzzle = player.r + 8 * DPR;
+      const vx = Math.cos(aimAngle) * 900 * DPR;
+      const vy = Math.sin(aimAngle) * 900 * DPR;
+      bullets.push({
+        x: player.x + Math.cos(aimAngle) * muzzle,
+        y: player.y + Math.sin(aimAngle) * muzzle,
+        vx, vy, r, life: 0
+      });
+      // 上限で古い弾を捨てる
+      if (bullets.length > 200) bullets.shift();
+    }
+
+    function loop(){
+      const now = performance.now();
+      const dt = Math.min(0.05, (now - lastTick) / 1000); // clamp 50ms
+      lastTick = now;
+
+      // 背景
+      ctx.clearRect(0, 0, cvs.width, cvs.height);
+      // 星屑風
+      ctx.fillStyle = '#0d1330';
+      ctx.fillRect(0, 0, cvs.width, cvs.height);
+      ctx.fillStyle = 'rgba(255,255,255,.08)';
+      for (let i=0;i<60;i++){
+        const x = (i*73 % cvs.width), y = ((i*199 + (now*0.04)) % cvs.height);
+        ctx.fillRect(x, y, 2, 2);
+      }
+
+      // 速度をなめらかに追従
+      const lerp = (a,b,t)=>a+(b-a)*t;
+      player.vx = lerp(player.vx, targetVX, 0.2);
+      player.vy = lerp(player.vy, targetVY, 0.2);
+
+      player.x += player.vx * dt;
+      player.y += player.vy * dt;
+
+      // 画面内に留める
+      const pad = player.r + 4*DPR;
+      if (player.x < pad) { player.x = pad; player.vx = 0; }
+      if (player.x > cvs.width - pad) { player.x = cvs.width - pad; player.vx = 0; }
+      if (player.y < pad) { player.y = pad; player.vy = 0; }
+      if (player.y > cvs.height - pad) { player.y = cvs.height - pad; player.vy = 0; }
+
+      // 機体を描画（進行方向へ向ける）
+      const ang = Math.atan2(player.vy, player.vx);
+      if (Math.hypot(player.vx, player.vy) > 10) aimAngle = ang;
+      drawShip(player.x, player.y, player.r, ang);
+
+      // 弾の更新＆描画
+      for (let i = bullets.length - 1; i >= 0; i--) {
+        const b = bullets[i];
+        b.life += dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        // 画面外 or 寿命で削除
+        if (b.life > 3 || b.x < -50 || b.y < -50 || b.x > cvs.width + 50 || b.y > cvs.height + 50) {
+          bullets.splice(i, 1);
+          continue;
+        }
+        // 描画（グローっぽく）
+        ctx.save();
+        const alpha = 1.0;
+        const grd = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r * 3);
+        grd.addColorStop(0, `rgba(255,230,120,${alpha})`);
+        grd.addColorStop(1, 'rgba(255,230,120,0)');
+        ctx.fillStyle = grd;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r*3, 0, Math.PI*2);
+        ctx.fill();
+        ctx.fillStyle = '#ffe678';
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r, 0, Math.PI*2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      requestAnimationFrame(loop);
+    }
+    loop();
+
+    // 矢印キーでも動かせる（簡易デバッグ用）
+    const keys = new Set();
+    window.addEventListener('keydown', (e)=>{ keys.add(e.key); });
+    window.addEventListener('keyup', (e)=>{ keys.delete(e.key); });
+    setInterval(()=>{
+      const sp = 500 * DPR;
+      targetVX = (keys.has('ArrowRight') - keys.has('ArrowLeft')) * sp;
+      targetVY = (keys.has('ArrowDown') - keys.has('ArrowUp')) * sp;
+    }, 30);
+  </script>
+</body>
+</html>

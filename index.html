@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>スマホ傾きコントローラー</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            text-align: center;
+            margin: 24px auto;
+            max-width: 720px;
+            padding: 0 16px;
+        }
+        .value {
+            font-size: 2em;
+            font-weight: bold;
+            color: #333;
+        }
+        .btn {
+            padding: 15px 25px;
+            font-size: 1.2em;
+            cursor: pointer;
+            margin: 10px;
+            border: none;
+            border-radius: 8px;
+            background-color: #007AFF;
+            color: white;
+        }
+        .btn.secondary { background-color: #555; }
+        .row { display: flex; gap: 8px; align-items: center; justify-content: center; flex-wrap: wrap; }
+        .row input {
+            padding: 10px 12px;
+            font-size: 1em;
+            border: 1px solid #ccc;
+            border-radius: 6px;
+            min-width: 220px;
+        }
+        .status {
+            font-size: .95em; color: #555; margin-top: 8px;
+        }
+        .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:.9em; }
+        .ok { background:#E6F6EA; color:#116D3F; }
+        .warn { background:#FFF1E6; color:#8A4B00; }
+        .err { background:#FEECEC; color:#8A1F1F; }
+        .hint { color:#666; font-size:.9em; }
+        .card { border:1px solid #eee; border-radius:12px; padding:16px; margin-top:16px; text-align:left; }
+        code { background:#f7f7f7; padding:2px 6px; border-radius:4px; }
+        .grid { display:grid; grid-template-columns: 1fr 1fr 1fr; gap:8px; }
+        .grid .value { font-size:1.4em; }
+        @media (max-width:520px){ .grid { grid-template-columns: 1fr; } }
+    </style>
+</head>
+<body>
+
+    <div id="app">
+        <h1>スマホを傾けてPC上のキャラを操作</h1>
+
+        <div class="card">
+            <div class="row" style="margin-bottom:8px;">
+                <input id="ws-url" placeholder="WebSocket URL" />
+                <input id="room" placeholder="ルーム (同じ文字列で紐づけ)" />
+            </div>
+            <div class="row">
+                <button id="connect-button" class="btn">接続して開始</button>
+                <button id="calib-button" class="btn secondary">センタリング</button>
+                <button id="shoot-button" class="btn" style="display:none;background-color:#FF3B30">玉を発射</button>
+            </div>
+            <div class="status">
+                接続: <span id="ws-state" class="pill warn">未接続</span>
+                / センサー: <span id="sensor-state" class="pill warn">未許可</span>
+            </div>
+            <p class="hint">PC側は <code>/viewer.html</code>（またはトップページ）を開いてください。同じWi‑Fi内でアクセスします。</p>
+        </div>
+
+        <div class="card">
+            <h3>リアルタイム値</h3>
+            <div class="grid">
+                <div>左右 (gamma):<br><span id="gamma" class="value">0</span></div>
+                <div>前後 (beta):<br><span id="beta" class="value">0</span></div>
+                <div>方角 (alpha):<br><span id="alpha" class="value">0</span></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const wsStateEl = document.getElementById('ws-state');
+        const sensorStateEl = document.getElementById('sensor-state');
+        const connectBtn = document.getElementById('connect-button');
+        const calibBtn = document.getElementById('calib-button');
+        const shootBtn = document.getElementById('shoot-button');
+        const wsUrlInput = document.getElementById('ws-url');
+        const roomInput = document.getElementById('room');
+
+        // デフォルト値（同一サーバーから配信されている前提）
+        const defaultWsScheme = (location.protocol === 'https:' ? 'wss' : 'ws');
+        wsUrlInput.value = `${defaultWsScheme}://${location.host}`;
+        roomInput.value = (new URLSearchParams(location.search).get('room')) || 'default';
+
+        let ws = null;
+        let lastSent = 0;
+        let zeroBeta = 0, zeroGamma = 0; // センタリング用オフセット
+
+        // iOS 13+ でのユーザー許可処理とWS接続をまとめて行う
+        connectBtn.addEventListener('click', async () => {
+            try {
+                await ensureSensorPermission();
+                connectWS();
+            } catch (e) {
+                console.error(e);
+                alert('センサー許可に失敗しました: ' + e?.message);
+            }
+        });
+
+        calibBtn.addEventListener('click', () => {
+            // 最新の値をそのまま0として扱う
+            zeroBeta = lastBeta;
+            zeroGamma = lastGamma;
+        });
+
+        async function ensureSensorPermission(){
+            if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+                const state = await DeviceOrientationEvent.requestPermission();
+                if (state !== 'granted') throw new Error('not granted');
+            }
+            window.addEventListener('deviceorientation', handleOrientation);
+            sensorStateEl.textContent = '許可済み';
+            sensorStateEl.className = 'pill ok';
+        }
+
+        function setWSState(txt, cls){
+            wsStateEl.textContent = txt; wsStateEl.className = 'pill ' + cls;
+        }
+
+        function connectWS(){
+            if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+            const url = wsUrlInput.value.trim();
+            if (!url) return alert('WebSocket URLを入力してください');
+            try{
+                ws = new WebSocket(url);
+            }catch(err){
+                alert('WS URLが不正です');
+                return;
+            }
+            setWSState('接続中…','warn');
+            ws.addEventListener('open', () => {
+                setWSState('接続済み','ok');
+                // 役割とルームをサーバに通知
+                ws.send(JSON.stringify({ type:'join', role:'controller', room: roomInput.value.trim() || 'default' }));
+                // 発射ボタンを表示
+                shootBtn.style.display = '';
+            });
+            ws.addEventListener('close', () => { setWSState('未接続','warn'); shootBtn.style.display = 'none'; });
+            ws.addEventListener('error', () => { setWSState('エラー','err'); shootBtn.style.display = 'none'; });
+        }
+
+        let lastAlpha = 0, lastBeta = 0, lastGamma = 0;
+        function handleOrientation(event) {
+            // 数値をそのまま確保（未接続でもUI更新は行う）
+            const alpha = Number(event.alpha || 0);
+            const beta = Number(event.beta || 0);
+            const gamma = Number(event.gamma || 0);
+
+            lastAlpha = alpha; lastBeta = beta; lastGamma = gamma;
+
+            document.getElementById('alpha').textContent = alpha.toFixed(2);
+            document.getElementById('beta').textContent = beta.toFixed(2);
+            document.getElementById('gamma').textContent = gamma.toFixed(2);
+
+            // 送信（約30fpsに間引き）
+            const now = Date.now();
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            if (now - lastSent < 33) return;
+            lastSent = now;
+
+            const room = roomInput.value.trim() || 'default';
+            const adjBeta = beta - zeroBeta;
+            const adjGamma = gamma - zeroGamma;
+            const msg = { type:'orient', room, alpha, beta: adjBeta, gamma: adjGamma, t: now };
+            try { ws.send(JSON.stringify(msg)); } catch {}
+        }
+
+        // 玉発射: 接続後に押せるボタン
+        function sendShoot(){
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            const room = roomInput.value.trim() || 'default';
+            const msg = { type:'shoot', room, t: Date.now() };
+            try { ws.send(JSON.stringify(msg)); } catch {}
+        }
+        // タップ/クリック両対応（連打OK）
+        shootBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); sendShoot(); });
+    </script>
+</body>
+</html>
